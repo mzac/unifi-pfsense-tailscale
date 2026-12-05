@@ -231,7 +231,7 @@ details summary{cursor:pointer;color:var(--acc);font-size:14px;margin:6px 0}
       b.onclick = () => download(r.name + ".zip", routerZip(r), "application/zip");
       out.push(el("div", { class: "dl" }, b));
       ["install.sh", "frr.conf", "keepalived.conf", "conntrackd.conf", "ts-maint.default", "interfaces.example"].forEach((f) => out.push(block(f, DEST[f], r.files[f])));
-      out.push(block("NAT rules", "added by install.sh", g.nat.map(([c, rule]) => "# " + c + "\niptables -t nat -A POSTROUTING " + rule).join("\n")));
+      out.push(block("NAT rules", "added by install.sh", ["# vip-snat chain (ts-maint follow switches it between the VIP and this router's own address)", "iptables -t nat -N vip-snat", "iptables -t nat -A vip-snat -j SNAT --to-source " + g.vip].concat(g.nat.map(([c, rule]) => "# " + c + "\niptables -t nat -A POSTROUTING " + rule)).join("\n")));
       out.push(el("p", { class: "note" }, "The zip also holds the files that are the same on every router: ts-maint, its systemd units, the conntrackd notify script and the systemd ordering overrides."));
     } else if (tab === "ts") {
       out.push(block("tailscale up", "on each router", g.tailscaleUp));

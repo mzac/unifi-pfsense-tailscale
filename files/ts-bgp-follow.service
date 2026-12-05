@@ -1,5 +1,5 @@
 [Unit]
-Description=ts-maint follow: BGP MED follows the Tailscale primary (0 primary / 200 standby)
+Description=ts-maint follow: BGP MED follows the Tailscale primary (0 / 200), tailnet->LAN SNAT follows the VIP
 After=network-online.target tailscaled.service frr.service
 Wants=network-online.target
 

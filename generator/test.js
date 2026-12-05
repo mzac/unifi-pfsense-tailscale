@@ -26,6 +26,7 @@ check("UniFi block == README", () => {
 check("NAT rules == files/rules.v4.nat", () => {
   const nat = rd("files/rules.v4.nat");
   out.nat.forEach(([, r]) => assert.ok(nat.includes("-A POSTROUTING " + r), r));
+  assert.ok(nat.includes(":vip-snat - [0:0]") && nat.includes("-A vip-snat -j SNAT --to-source " + out.vip), "vip-snat chain");
 });
 check("tailscale up == README", () => {
   const readme = rd("README.md");

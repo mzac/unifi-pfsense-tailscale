@@ -7,6 +7,10 @@
 #   - BGP:  `ts-maint follow` (ts-bgp-follow.service) sets the outbound MED to 0 on the Tailscale primary and 200 on
 #           the standby, so the UniFi Gateway routes LAN -> tailnet through the same node (symmetric routing).
 #   - VRRP: keepalived runs `ts-maint is-primary` as a track script, so the SNAT VIP lives on the Tailscale primary.
+#   - SNAT: the same loop keeps the iptables chain vip-snat (tailnet -> LAN) at "SNAT to the VIP" while this node holds
+#           the VIP, and "MASQUERADE" (its own inside address) while it doesn't. Replies to the VIP only reach the VIP
+#           owner, so a standby that forwards tailnet -> LAN (a client using it as exit node without accepting the
+#           subnet routes, e.g. Linux without --accept-routes) must use its own address.
 #
 #   ts-maint status [--motd]   who is active for LAN -> tailnet (BGP) and tailnet -> LAN (Tailscale primary), VIP owner
 #   ts-maint drain             withdraw this node: Tailscale routes/exit node off (the peer becomes primary at once),
@@ -14,7 +18,7 @@
 #   ts-maint undrain           restore the saved advertise state, BGP session and keepalived
 #   ts-maint reboot            drain, check the peer took over, then reboot (undrain runs at boot via
 #                              ts-maint-restore.service). Runs DETACHED, so it survives the drain cutting your SSH session
-#   ts-maint follow            loop for ts-bgp-follow.service: MED 0 when Tailscale primary, else 200
+#   ts-maint follow            loop for ts-bgp-follow.service: MED 0 when Tailscale primary, else 200; vip-snat chain
 #   ts-maint is-primary        exit 0 when this node is the Tailscale primary (keepalived track script)
 #
 # Settings: /etc/default/ts-maint (see the README); the defaults below match the README's example address plan.
@@ -63,6 +67,29 @@ peer_bgp_up() { timeout 2 bash -c "</dev/tcp/$1/179" 2>/dev/null && echo yes || 
 
 vip_here() { ip -4 addr show dev "$VIP_DEV" | grep -q " $VIP/"; }
 
+# tailnet -> LAN source NAT (POSTROUTING ... -o $VIP_DEV -j vip-snat): the VIP when we own it, else our own address.
+snat_mode() {
+    case "$(iptables -t nat -S vip-snat 2>/dev/null | grep -- '^-A ')" in
+        "-A vip-snat -j SNAT --to-source $VIP") echo vip ;;
+        "-A vip-snat -j MASQUERADE") echo own ;;
+        *) echo "?" ;;
+    esac
+}
+
+snat_sync() {
+    local want rule
+    vip_here && want=vip || want=own
+    [ "$(snat_mode)" = "$want" ] && return 0
+    [ "$want" = vip ] && rule=(-j SNAT --to-source "$VIP") || rule=(-j MASQUERADE)
+    iptables -t nat -N vip-snat 2>/dev/null
+    # replace in place when there is exactly one rule, so no packet ever sees an empty chain
+    if [ "$(iptables -t nat -S vip-snat | grep -c -- '^-A ')" = 1 ]; then
+        iptables -t nat -R vip-snat 1 "${rule[@]}"
+    else
+        iptables -t nat -F vip-snat && iptables -t nat -A vip-snat "${rule[@]}"
+    fi && echo "VIP $( [ "$want" = vip ] && echo here || echo elsewhere) -> tailnet -> LAN SNAT: $want address"
+}
+
 status() {
     local motd=${1:-} me sp peer pon pp bgp lan tn med dr=""
     me=$(self); read -r sp peer pon pp < <(ts_roles); bgp=$(bgp_state)
@@ -90,6 +117,7 @@ status() {
         echo "LAN -> tailnet:  $lan (BGP to $GW: $bgp)"
         echo "peer:            $peer online=$pon primary=$pp bgp-port-reachable=$( [ -n "$PEER_IP" ] && peer_bgp_up "$PEER_IP" || echo ?)"
         echo "SNAT VIP:        $VIP $(vip_here && echo 'OWNED here (VRRP master)' || echo 'on the peer')"
+        echo "tailnet -> LAN SNAT: $(snat_mode) (vip = $VIP, own = this node's $VIP_DEV address)"
     fi
 }
 
@@ -138,7 +166,7 @@ set_med() {
     vtysh -c "clear bgp ipv4 unicast $GW soft out" >/dev/null 2>&1 && echo "$1" > "$STATE/med"
 }
 
-follow() {   # every 1 s: MED 0 if this node is the Tailscale primary, else 200
+follow() {   # every 1 s: MED 0 if this node is the Tailscale primary, else 200; vip-snat follows the VIP
     local want cur sp _
     rm -f "$STATE/med"
     while :; do
@@ -148,6 +176,7 @@ follow() {   # every 1 s: MED 0 if this node is the Tailscale primary, else 200
         if [ "$sp" != "?" ] && [ "$want" != "$cur" ]; then
             set_med "$want" && echo "tailscale primary=$sp -> MED $want"
         fi
+        snat_sync
         sleep 1
     done
 }

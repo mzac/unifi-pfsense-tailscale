@@ -46,9 +46,9 @@ All addresses below are **examples**: substitute your own.
 |---|---|---|
 | Tailscale | both VMs | Same subnet routes + exit node on both; Tailscale makes one VM **primary** (sticky until it goes offline or stops advertising). |
 | FRR (`bgpd`) | both VMs | Advertises `100.64.0.0/10` (a Null0 static, redistributed) to the UniFi Gateway; learns the LAN routes. |
-| `ts-maint follow` | both VMs | Every second: MED **0** on the Tailscale primary, **200** on the standby. The UniFi Gateway takes the lowest MED, so LAN → tailnet goes to the primary. |
+| `ts-maint follow` | both VMs | Every second: MED **0** on the Tailscale primary, **200** on the standby. The UniFi Gateway takes the lowest MED, so LAN → tailnet goes to the primary. Also points the tailnet → LAN SNAT at the VIP or at the VM's own address (see [NAT](#nat-iptables)). |
 | keepalived | both VMs | VRRP VIP `10.99.0.10`; a track script adds +50 priority on the Tailscale primary, so the VIP follows it. |
-| iptables | both VMs | tailnet → LAN is SNATed to the VIP; LAN → tailnet is masqueraded to the VM's Tailscale IP; exit-node traffic is masqueraded to the WAN. |
+| iptables | both VMs | tailnet → LAN is SNATed to the VIP (on the VM that holds it; the other uses its own address); LAN → tailnet is masqueraded to the VM's Tailscale IP; exit-node traffic is masqueraded to the WAN. |
 | conntrackd | both VMs | FTFW sync of the conntrack/NAT table over the transit VLAN; the new VRRP master commits it into the kernel. |
 | `ts-maint` | both VMs | `status`, `drain`, `undrain`, `reboot` (drain first, then reboot). |
 
@@ -274,11 +274,30 @@ Add these to the `*nat` table in `/etc/iptables/rules.v4` (full section:
 -A POSTROUTING -s 10.0.0.0/8 -o tailscale0 -j MASQUERADE
 # exit node: tailnet -> internet via WAN
 -A POSTROUTING -s 100.64.0.0/10 -o ens18 -j MASQUERADE
-# tailnet -> LAN: SNAT to the shared VIP (state synced by conntrackd)
--A POSTROUTING -s 100.64.0.0/10 -o ens19 -j SNAT --to-source 10.99.0.10
+# tailnet -> LAN: via vip-snat (state synced by conntrackd)
+-A POSTROUTING -s 100.64.0.0/10 -o ens19 -j vip-snat
+-A vip-snat -j SNAT --to-source 10.99.0.10
 ```
 
-The SNAT rule is harmless on the standby: it only carries traffic once it owns the VIP and is the Tailscale primary.
+(and `:vip-snat - [0:0]` with the other chain declarations at the top of the `*nat` section).
+
+`ts-maint follow` keeps the `vip-snat` chain in step with the VIP, every second: **SNAT to the VIP** while this VM
+holds it, **MASQUERADE** (its own `ens19` address) while it doesn't. Replies to the VIP only ever reach the VIP
+owner, so a VM without the VIP must not use it as a source.
+
+That case is real: **both VMs are exit nodes all the time** (Tailscale has no primary/standby for exit nodes; each
+client picks one). A client using the *standby* as its exit node, and **not** accepting your subnet routes, sends LAN
+traffic there too: Linux clients without `--accept-routes`. Clients with the routes (Windows, macOS, iOS, Android,
+or Linux with `--accept-routes`) send LAN traffic to the primary, because the subnet routes are more specific than
+the exit node's `0.0.0.0/0`. A tailnet policy that only grants `autogroup:internet` blocks LAN traffic through the
+exit node entirely. Connections through the standby use its own address, so they don't survive a failover; those
+through the primary do, as before.
+
+> **Upgrading an install that SNATs straight to the VIP** (`-A POSTROUTING … -j SNAT --to-source 10.99.0.10`): copy
+> the new `ts-maint` and `ts-bgp-follow.service`, then `iptables -t nat -N vip-snat`,
+> `iptables -t nat -A vip-snat -j SNAT --to-source 10.99.0.10`, add the jump rule, delete the old SNAT rule,
+> `netfilter-persistent save`, `systemctl daemon-reload && systemctl restart ts-bgp-follow`. A regenerated
+> `install.sh` does all of this.
 
 ## ts-maint (role, MED follow, drain)
 
@@ -347,6 +366,7 @@ vtysh -c "show bgp summary"                        # neighbor 10.99.0.1 Establis
 vtysh -c "show ip bgp neighbors 10.99.0.1 advertised-routes"   # 100.64.0.0/10, metric 0 (primary) / 200 (standby)
 ip -4 addr show dev ens19                          # 10.99.0.10 only on the primary
 iptables -t nat -S POSTROUTING                     # the three rules above
+iptables -t nat -S vip-snat                        # primary: SNAT --to-source 10.99.0.10; standby: MASQUERADE
 systemctl --failed                                 # nothing
 pgrep -a conntrackd                                # exactly ONE process, started by systemd
 conntrackd -s                                      # primary: "cache internal" ~= standby: "cache external"
@@ -393,8 +413,9 @@ exist, and the prefix lists must match on both sides.
 overrides MED: remove it. Routes must be approved in the Tailscale admin console.
 
 **The tailnet can't reach the LAN.** `ip -4 addr show dev ens19` on the primary must hold the VIP
-(`journalctl -u keepalived`). The SNAT rule must be present, and `tailscale debug prefs` must show `NoSNAT: true`
-(with Tailscale's SNAT on, its MASQUERADE runs first and the VIP is never used).
+(`journalctl -u keepalived`). The jump to `vip-snat` must be present, `iptables -t nat -S vip-snat` must show the VIP
+on the VIP owner (`journalctl -u ts-bgp-follow` shows the switches), and `tailscale debug prefs` must show
+`NoSNAT: true` (with Tailscale's SNAT on, its MASQUERADE runs first and the VIP is never used).
 
 ## Migrating from the previous version of this guide
 
@@ -407,7 +428,8 @@ standby VM, and used Tailscale's own SNAT. To move to this design, without an ou
    `gateway-in` / `gateway-out` route-maps and `bgp default local-preference`.
 3. On the gateway: remove the standby's local-preference route-map (and the MED route-map towards it). From now
    on the gateway follows the VMs' MED.
-4. Add the SNAT-to-VIP and exit-node MASQUERADE rules, then `tailscale set --snat-subnet-routes=false` on both VMs.
+4. Add the `vip-snat` chain and rules and the exit-node MASQUERADE rule, then `tailscale set --snat-subnet-routes=false`
+   on both VMs.
 5. Test a planned failover: keep an SSH session from a tailnet device to a LAN host open, run
    `ts-maint reboot` on the primary, and check that the session survives.
 

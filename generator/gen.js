@@ -282,7 +282,7 @@ iface ${v.inIf} inet static
       ["LAN -> tailnet: appear as this router's Tailscale IP", `-s ${lan.text} -o tailscale0 -j MASQUERADE`],
     ];
     if (v.exitNode) r.push(["exit node: tailnet -> internet via WAN", `-s 100.64.0.0/10 -o ${v.wanIf} -j MASQUERADE`]);
-    r.push(["tailnet -> LAN: SNAT to the shared VIP (state synced by conntrackd)", `-s 100.64.0.0/10 -o ${v.inIf} -j SNAT --to-source ${v.vip}`]);
+    r.push(["tailnet -> LAN: via vip-snat (SNAT to the VIP on the VIP owner, own address elsewhere; kept by ts-maint follow)", `-s 100.64.0.0/10 -o ${v.inIf} -j vip-snat`]);
     return r;
   }
 
@@ -393,7 +393,16 @@ put keepalived.service.override.conf /etc/systemd/system/keepalived.service.d/ov
 
 echo "== NAT rules"
 add_rule() { iptables -t nat -C POSTROUTING "$@" 2>/dev/null && echo "  present: $*" || run iptables -t nat -A POSTROUTING "$@"; }
+# vip-snat: seeded with SNAT to the VIP; ts-maint follow switches it to MASQUERADE whenever this router lacks the VIP
+if ! iptables -t nat -S vip-snat >/dev/null 2>&1; then
+    run iptables -t nat -N vip-snat
+    run iptables -t nat -A vip-snat -j SNAT --to-source ${v.vip}
+fi
 ${rules.replace(/^    /gm, "")}
+# an older install SNATed straight to the VIP from POSTROUTING: drop that rule now the jump to vip-snat is in place
+if iptables -t nat -C POSTROUTING -s 100.64.0.0/10 -o ${v.inIf} -j SNAT --to-source ${v.vip} 2>/dev/null; then
+    run iptables -t nat -D POSTROUTING -s 100.64.0.0/10 -o ${v.inIf} -j SNAT --to-source ${v.vip}
+fi
 run netfilter-persistent save
 
 echo "== Tailscale"
@@ -447,7 +456,7 @@ WantedBy=multi-user.target
   const REPO_FILES = ["ts-maint", "primary-backup.sh", "ts-bgp-follow.service", "ts-maint-restore.service",
     "ts-role.sh", "conntrackd.service.override.conf", "keepalived.service.override.conf"];
 
-  // Returns { unifi, policy, tailscaleUp, nat: [[comment, rule]], routers: [{name, files: {path: text}}] }.
+  // Returns { unifi, policy, tailscaleUp, nat: [[comment, rule]], vip, routers: [{name, files: {path: text}}] }.
   // `repo` maps REPO_FILES names to their text (fetched by the page); missing ones are left out.
   function generate(v, repo) {
     repo = repo || {};
@@ -465,7 +474,7 @@ WantedBy=multi-user.target
       REPO_FILES.forEach((f) => { if (repo[f] != null) files[f] = repo[f]; });
       return { name: me === 1 ? v.r1 : v.r2, files };
     });
-    return { unifi: unifi(v), policy: policy(v), tailscaleUp: tailscaleUp(v), nat: natRules(v), routers };
+    return { unifi: unifi(v), policy: policy(v), tailscaleUp: tailscaleUp(v), nat: natRules(v), vip: v.vip, routers };
   }
 
   // ---------- tiny ZIP writer (store, no compression) ----------
